@@ -1,0 +1,244 @@
+# Builds the Docker image (Dockerfile) and publishes it to the GitHub
+# Container Registry as ghcr.io/<owner>/<repo>, for linux/amd64 and
+# linux/arm64.
+#
+# - Pull requests: build both platforms and smoke-test them; nothing is pushed.
+# - Pushes to main: publish :main and :sha-<commit>.
+# - Tags vX.Y.Z: publish :X.Y.Z, :X.Y and :latest.
+#
+# Each platform builds on its own native runner (no QEMU), is started against
+# Postgres to check that migrations run and the server answers, and is pushed
+# by digest. A last job joins the digests into one multi-platform image, tags
+# it and attaches signed build provenance:
+#   gh attestation verify oci://ghcr.io/<owner>/<repo>:latest -R <owner>/<repo>
+
+name: Docker image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  # Publishing is skipped for pull requests, which may come from forks.
+  PUBLISH: ${{ github.event_name != 'pull_request' }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # GHCR names must be lowercase; the repository's may not be.
+      - name: Image name
+        run: |
+          echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          platform='${{ matrix.platform }}'
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.PUBLISH == 'true'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Build into the runner's Docker so the image can be started below.
+      - name: Build for testing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: signudoc:smoke
+          load: true
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
+          cache-to: type=gha,mode=max,scope=${{ env.PLATFORM_PAIR }}
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          docker network create smoke
+          docker run -d --name db --network smoke \
+            -e POSTGRES_USER=signudoc -e POSTGRES_PASSWORD=smoke-test-password \
+            -e POSTGRES_DB=signudoc postgres:17-alpine
+          timeout 60 sh -c 'until docker exec db pg_isready -q -U signudoc -d signudoc; do sleep 1; done'
+
+          docker run -d --name app --network smoke -p 3000:3000 \
+            -e DATABASE_URL=postgres://signudoc:smoke-test-password@db:5432/signudoc \
+            -e APP_URL=http://localhost:3000 \
+            -e BETTER_AUTH_SECRET="$(openssl rand -hex 32)" \
+            -e EMAIL_DRIVER=capture \
+            signudoc:smoke
+
+          # Migrations ran and the server answers.
+          timeout 60 sh -c 'until curl -fsS http://localhost:3000/api/auth/ok; do sleep 1; done'
+          echo
+          docker logs app 2>&1 | grep -q '\[migrate\] done'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/setup)" = 200
+          # Runs as the unprivileged user, and its HEALTHCHECK passes.
+          test "$(docker exec app id -u)" = 1001
+          # shellcheck disable=SC2016 # expanded by the inner sh, on purpose
+          timeout 90 sh -c 'until [ "$(docker inspect -f "{{.State.Health.Status}}" app)" = healthy ]; do sleep 2; done'
+          # Stops promptly on SIGTERM.
+          timeout 15 docker stop app
+          echo "Smoke test passed for ${{ matrix.platform }}."
+
+      - name: Logs on failure
+        if: failure()
+        run: docker logs app || true
+
+      # The same build again (all cached), pushed by digest only. Tags are
+      # added once both platforms are in, by the merge job.
+      - id: push
+        name: Push by digest
+        if: env.PUBLISH == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,"name=${{ env.IMAGE }}",push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
+
+      - name: Export digest
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.PUBLISH == 'true'
+        with:
+          name: digests-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish multi-platform image
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Image name
+        run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+          flavor: latest=auto
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: manifest
+        name: Create the multi-platform image
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          DESCRIPTION: ${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.description'] }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          args=()
+          while read -r tag; do args+=(--tag "$tag"); done \
+            < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          # Index annotations: GHCR shows these on the package page and uses
+          # the source to link the package to this repository.
+          args+=(--annotation "index:org.opencontainers.image.source=${SOURCE}")
+          args+=(--annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}")
+          args+=(--annotation "index:org.opencontainers.image.description=${DESCRIPTION:-SignuDoc}")
+          args+=(--annotation "index:org.opencontainers.image.licenses=MIT")
+          for digest in *; do args+=("${IMAGE}@sha256:${digest}"); done
+
+          docker buildx imagetools create "${args[@]}"
+
+          first_tag=$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          docker buildx imagetools inspect "$first_tag"
+          digest=$(docker buildx imagetools inspect "$first_tag" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          {
+            echo "### Published ${IMAGE}"
+            echo
+            echo "Digest: \`${DIGEST}\`"
+            echo
+            jq -r '.tags[] | "- `" + . + "`"' <<< "$DOCKER_METADATA_OUTPUT_JSON"
+          } >> "$GITHUB_STEP_SUMMARY"

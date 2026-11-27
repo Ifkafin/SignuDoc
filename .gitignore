@@ -10,6 +10,7 @@ dist/
 
 # Environment
 .env
+signudoc.env
 .env.*
 !.env.example
 

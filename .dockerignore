@@ -1,0 +1,39 @@
+# Keep the build context small and free of secrets and local state.
+
+# VCS and editors
+.git
+.github
+.vscode
+.idea
+.DS_Store
+.claude
+
+# Dependencies and build output (rebuilt inside the image)
+node_modules
+.next
+dist
+*.tsbuildinfo
+next-env.d.ts
+
+# Secrets and local data
+.env
+.env.*
+!.env.example
+.data
+
+# Tests, docs and tooling not needed to build
+e2e
+test-results
+playwright-report
+playwright.config.ts
+docs
+LICENSES
+*.md
+!src/**/*.md
+!THIRD_PARTY_NOTICES.md
+
+# Docker files themselves
+Dockerfile
+.dockerignore
+docker-compose*.yml
+compose*.yml

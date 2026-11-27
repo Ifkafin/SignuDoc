@@ -1,23 +1,177 @@
-# Local Postgres for development and the end-to-end test.
-#   npm run db:start    start it and apply migrations
-#   npm run db:stop     stop it (data is kept)
-#   npm run db:reset    wipe it and start fresh
+# SignuDoc in production, behind an existing Traefik (the defaults match the
+# Traefik that Dokploy runs).
+#
+# With Dokploy: create a Docker Compose service, paste this file, put the
+# settings from .env.example in its Environment tab (Dokploy writes them to
+# .env beside this file) and deploy. Do not add a domain in Dokploy's
+# Domains tab: the Traefik labels below already route SIGNUDOC_HOST.
+#
+# Without Dokploy:
+#   cp .env.example .env     fill it in (see the comments there)
+#   docker compose up -d
+#   docker compose logs -f app
+#
+# Then open https://$SIGNUDOC_HOST and finish setup with $SETUP_TOKEN.
+#
+# Three services:
+#   db         Postgres, reachable only from the internal network.
+#   app        SignuDoc, routed by Traefik; on the internal network and on
+#              Traefik's. Applies database migrations when it starts.
+#   scheduler  Calls the app's internal jobs on schedule (what Vercel's cron
+#              does on Vercel): webhook retries hourly, the daily cleanup at
+#              09:00 UTC and, when a backup store is set, the backup at 08:00.
+#
+# Update:   docker compose pull && docker compose up -d
+# DB dump:  docker compose exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' > signudoc.dump
+
+name: signudoc
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
 services:
   db:
-    image: postgres:17
+    image: postgres:17-alpine
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: signudoc
-      POSTGRES_PASSWORD: signudoc
-      POSTGRES_DB: signudoc
-    ports:
-      - "127.0.0.1:5432:5432"
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
     volumes:
-      - signudoc-db:/var/lib/postgresql/data
+      - db-data:/var/lib/postgresql/data
+    networks:
+      - internal
+    shm_size: 256m
+    stop_grace_period: 1m
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U signudoc -d signudoc"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
+      test:
+        ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    # Postgres's entrypoint switches from root to the postgres user, so it
+    # keeps the capabilities it needs for that.
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      traefik.enable: "false"
+    logging: *logging
+
+  app:
+    image: ${SIGNUDOC_IMAGE:-ghcr.io/ifkafin/signudoc}:${SIGNUDOC_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    # Every SignuDoc setting in .env reaches the app (RESEND_API_KEY,
+    # SETUP_TOKEN, SSO_*, SEAL_*, ...). The ones below are built from it.
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      APP_URL: https://${SIGNUDOC_HOST:?Set SIGNUDOC_HOST in .env}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?Set BETTER_AUTH_SECRET in .env}
+      RETENTION_JOB_SECRET: ${RETENTION_JOB_SECRET:?Set RETENTION_JOB_SECRET in .env}
+    volumes:
+      - app-data:/app/.data
+    # The image writes only to /app/.data; everything else is read-only.
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/.next/cache:uid=1001,gid=1001
+    <<: *hardening
+    networks:
+      - internal
+      - proxy
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: ${TRAEFIK_NETWORK:-dokploy-network}
+      traefik.http.services.signudoc.loadbalancer.server.port: "3000"
+      # HTTPS. /api/internal/* is for the scheduler only, so it is not routed.
+      traefik.http.routers.signudoc.rule: Host(`${SIGNUDOC_HOST}`) && !PathPrefix(`/api/internal`)
+      traefik.http.routers.signudoc.entrypoints: ${TRAEFIK_ENTRYPOINT:-websecure}
+      traefik.http.routers.signudoc.tls: "true"
+      traefik.http.routers.signudoc.tls.certresolver: ${TRAEFIK_CERTRESOLVER:-letsencrypt}
+      traefik.http.routers.signudoc.service: signudoc
+      # Plain HTTP only redirects to HTTPS.
+      traefik.http.routers.signudoc-http.rule: Host(`${SIGNUDOC_HOST}`)
+      traefik.http.routers.signudoc-http.entrypoints: ${TRAEFIK_HTTP_ENTRYPOINT:-web}
+      traefik.http.routers.signudoc-http.middlewares: signudoc-https
+      traefik.http.routers.signudoc-http.service: signudoc
+      traefik.http.middlewares.signudoc-https.redirectscheme.scheme: https
+      traefik.http.middlewares.signudoc-https.redirectscheme.permanent: "true"
+    logging: *logging
+
+  scheduler:
+    image: ${SIGNUDOC_IMAGE:-ghcr.io/ifkafin/signudoc}:${SIGNUDOC_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      RETENTION_JOB_SECRET: ${RETENTION_JOB_SECRET}
+      BACKUP_ENABLED: ${BACKUP_BLOB_READ_WRITE_TOKEN:+1}
+    # A tiny init as PID 1, so `docker compose stop` ends the loop at once.
+    init: true
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -u
+        run() {
+          if wget -q -O /dev/null -T 300 \
+               --header "Authorization: Bearer $$RETENTION_JOB_SECRET" \
+               "http://app:3000/api/internal/$$1"; then
+            echo "[scheduler] $$(date -u +%FT%TZ) $$1: ok"
+          else
+            echo "[scheduler] $$(date -u +%FT%TZ) $$1: failed" >&2
+          fi
+        }
+        echo "[scheduler] started"
+        while :; do
+          sleep $$((3600 - $$(date -u +%s) % 3600))
+          hour=$$(date -u +%H)
+          [ "$$hour" = 08 ] && [ -n "$${BACKUP_ENABLED:-}" ] && run backup
+          [ "$$hour" = 09 ] && run retention
+          run webhooks
+        done
+    read_only: true
+    <<: *hardening
+    networks:
+      - internal
+    deploy:
+      resources:
+        limits:
+          memory: 64m
+    healthcheck:
+      disable: true
+    labels:
+      traefik.enable: "false"
+    logging: *logging
+
+networks:
+  # No route to the internet: Postgres and the scheduler only talk to the
+  # app. The app reaches the internet (email, signing providers) through
+  # Traefik's network.
+  internal:
+    internal: true
+  proxy:
+    name: ${TRAEFIK_NETWORK:-dokploy-network}
+    external: true
 
 volumes:
-  signudoc-db:
+  db-data:
+  app-data:

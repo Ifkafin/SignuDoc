@@ -6,7 +6,13 @@ import {
   MAX_NUMBER_ENTRY_LENGTH,
   MAX_RADIO_GROUP_BUTTONS,
 } from "../field-choices.ts";
-import { fieldInputMethods, fieldTypes } from "../types/domain.ts";
+import { dateFormats } from "../signing-date.ts";
+import {
+  alwaysRequiredFieldTypes,
+  fieldInputMethods,
+  fieldTypes,
+  type FieldType,
+} from "../types/domain.ts";
 import { toWellFormedText } from "../whole-characters.ts";
 import {
   idSchema,
@@ -15,6 +21,10 @@ import {
   optionalTrimmedString,
   unixTimestampSchema,
 } from "./common.ts";
+
+const alwaysRequiredFieldTypeSet: ReadonlySet<FieldType> = new Set(
+  alwaysRequiredFieldTypes,
+);
 
 export const fieldTypeSchema = z.enum(fieldTypes);
 export const fieldInputMethodSchema = z.enum(fieldInputMethods);
@@ -55,6 +65,8 @@ export const fieldPlacementSchema = z
     options: z.array(fieldOptionSchema).max(MAX_FIELD_OPTIONS).optional(),
     // The group a radio button belongs to. The signer picks one per group.
     groupId: z.string().trim().min(1).max(64).optional(),
+    // What a date field stamps. Left out, it stamps the day.
+    dateFormat: z.enum(dateFormats).optional(),
   })
   .superRefine((field, ctx) => {
     if (field.label !== undefined && !isWellFormedUnicode(field.label)) {
@@ -62,6 +74,14 @@ export const fieldPlacementSchema = z
         code: z.ZodIssueCode.custom,
         message: "Field label must contain valid Unicode text",
         path: ["label"],
+      });
+    }
+
+    if (field.dateFormat !== undefined && field.type !== "date") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Only date fields have a date format",
+        path: ["dateFormat"],
       });
     }
 
@@ -111,13 +131,7 @@ export const fieldPlacementSchema = z
       });
     }
 
-    if (
-      (field.type === "signature" ||
-        field.type === "initials" ||
-        field.type === "date" ||
-        field.type === "name") &&
-      !field.required
-    ) {
+    if (alwaysRequiredFieldTypeSet.has(field.type) && !field.required) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: `${field.type} fields are always required`,

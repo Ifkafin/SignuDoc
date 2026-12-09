@@ -1,5 +1,5 @@
-import { issueSignedToken, type IssuedSignedToken } from "@vercel/blob";
-import { handleUploadPresigned } from "@vercel/blob/client";
+import { issueSignedToken, type IssuedSignedToken } from "@ifkafin/blob";
+import { handleUploadPresigned } from "@ifkafin/blob/client";
 
 import { MAX_UPLOAD_SIZE_BYTES } from "../types/domain.ts";
 import { isPendingUploadKey } from "./storage-keys.ts";

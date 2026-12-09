@@ -1,4 +1,4 @@
-import { BlobNotFoundError, del, get, head, put } from "@vercel/blob";
+import { BlobNotFoundError, del, get, head, put } from "@ifkafin/blob";
 
 import { type EnvSource } from "../../utils/env.ts";
 import { ServiceConfigurationError } from "../service-config.ts";

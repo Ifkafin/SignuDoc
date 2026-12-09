@@ -279,7 +279,7 @@ async function createDraftFromDirectUpload(input: {
   title: string;
   uploadPrefix: string;
 }) {
-  const { uploadPresigned } = await import("@vercel/blob/client");
+  const { uploadPresigned } = await import("@ifkafin/blob/client");
   const uploadKey = `${input.uploadPrefix}${crypto.randomUUID()}.pdf`;
 
   await uploadPresigned(uploadKey, input.file, {

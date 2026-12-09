@@ -2,7 +2,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 
-import { del, get, list, put } from "@vercel/blob";
+import { del, get, list, put } from "@ifkafin/blob";
 
 import { type DbPool, getDb } from "./db/connection.ts";
 import { readEnv, type EnvSource } from "./utils/env.ts";

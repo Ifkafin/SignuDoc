@@ -11,6 +11,8 @@ concurrency:
 
 permissions:
   contents: read
+  # npm ci reads @ifkafin/blob from GitHub Packages.
+  packages: read
 
 jobs:
   check:
@@ -23,6 +25,8 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - run: npm run typecheck
       - run: npm run lint
       # Poppler's pdfsig, so the seal tests check signatures the way a PDF
@@ -62,6 +66,8 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # The tests that need a real Postgres: the rate limit statement and
       # the cleanup job's lock.
       - run: npm run test:db

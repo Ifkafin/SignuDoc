@@ -2,7 +2,7 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 
 import { frameAncestorsFor } from "@/lib/embed-origin";
-import { supportsDirectUploads } from "@/lib/services/storage/driver";
+import { directUploadSource } from "@/lib/services/storage/driver";
 
 const DEFAULT_PERMISSIONS_POLICY = [
   "accelerometer=()",
@@ -27,26 +27,14 @@ function isVercelPreview() {
   return process.env.VERCEL === "1" && process.env.VERCEL_ENV === "preview";
 }
 
-// With Vercel Blob the upload page sends the PDF straight to the Blob API,
-// so the browser must be allowed to connect to it. The address is the one
-// the Blob SDK uses, including its override for a stand-in API.
-// https://vercel.com/docs/vercel-blob/vercel-signed-urls#presigned-uploads
-const DEFAULT_BLOB_API_URL = "https://vercel.com/api/blob";
-
+// With direct uploads the upload page sends the PDF straight to the S3
+// bucket, so the browser must be allowed to connect to it.
 function resolveBlobUploadSource() {
   try {
-    if (!supportsDirectUploads()) {
-      return false;
-    }
+    return directUploadSource() ?? false;
   } catch {
     return false;
   }
-
-  const apiUrl =
-    process.env.NEXT_PUBLIC_VERCEL_BLOB_API_URL?.trim() || DEFAULT_BLOB_API_URL;
-
-  // The trailing slash limits the allowance to this path and below.
-  return `${apiUrl.replace(/\/+$/, "")}/`;
 }
 
 /**

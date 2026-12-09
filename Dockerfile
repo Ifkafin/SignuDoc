@@ -27,8 +27,13 @@ FROM node:${NODE_VERSION}-alpine${ALPINE_VERSION} AS node
 # ---------------------------------------------------------------------------
 FROM node AS deps
 WORKDIR /src
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
+# @ifkafin/blob comes from GitHub Packages, which needs a token that can read
+# packages. It is a build secret, so it stays out of every layer:
+#   docker build --secret id=node_auth_token,env=NODE_AUTH_TOKEN .
 RUN --mount=type=cache,target=/root/.npm \
+    --mount=type=secret,id=node_auth_token \
+    NODE_AUTH_TOKEN="$(cat /run/secrets/node_auth_token 2>/dev/null)" \
     npm ci --no-audit --no-fund
 
 # ---------------------------------------------------------------------------

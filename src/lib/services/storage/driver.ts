@@ -5,7 +5,11 @@ import { type EnvSource } from "../../utils/env.ts";
 
 export type StorageDriver = "azure" | "blob" | "local";
 
-/** True when a Vercel Blob store is connected to the project. */
+/**
+ * True when a blob store is configured. In this fork the "blob" driver uses
+ * @ifkafin/blob, so BLOB_READ_WRITE_TOKEN is an `s3://` token for an
+ * S3-compatible bucket rather than a Vercel Blob token.
+ */
 export function hasBlobCredentials(env: EnvSource = process.env): boolean {
   return Boolean(
     env.BLOB_READ_WRITE_TOKEN?.trim() || env.BLOB_STORE_ID?.trim(),
@@ -17,9 +21,9 @@ export function hasBlobCredentials(env: EnvSource = process.env): boolean {
  *   variables are common names other tooling sets too, and picking them up
  *   by themselves could switch an install away from the store its documents
  *   are in.
- * - "blob": Vercel Blob. Chosen automatically once a Blob store is connected
- *   to the project, and always on Vercel, where there is no disk to keep
- *   files on.
+ * - "blob": S3-compatible object storage through @ifkafin/blob, which keeps
+ *   the Vercel Blob API. Chosen automatically once BLOB_READ_WRITE_TOKEN is
+ *   set, and always on Vercel, where there is no disk to keep files on.
  * - "local": files on this machine's disk. The default everywhere else.
  *
  * STORAGE_DRIVER overrides the choice.
@@ -53,4 +57,53 @@ export function resolveStorageDriver(
  */
 export function supportsDirectUploads(env: EnvSource = process.env): boolean {
   return resolveStorageDriver(env) === "blob";
+}
+
+/**
+ * Where the browser sends a direct upload, for the page's
+ * Content-Security-Policy: the bucket named by an S3 token
+ * (`s3://key:secret@host/bucket`, read by @ifkafin/blob), ending in a slash
+ * so the allowance covers that bucket only. Null without direct uploads or
+ * an S3 token.
+ */
+export function directUploadSource(
+  env: EnvSource = process.env,
+): string | null {
+  if (!supportsDirectUploads(env)) {
+    return null;
+  }
+
+  const token = env.BLOB_READ_WRITE_TOKEN?.trim();
+
+  if (!token) {
+    return null;
+  }
+
+  let url: URL;
+
+  try {
+    url = new URL(token);
+  } catch {
+    return null;
+  }
+
+  const scheme =
+    url.protocol === "s3:"
+      ? "https"
+      : url.protocol === "s3+http:"
+        ? "http"
+        : null;
+  const bucket = url.pathname.replace(/^\/+|\/+$/g, "");
+
+  if (!scheme || !url.host || !bucket) {
+    return null;
+  }
+
+  const pathStyle = !["false", "0"].includes(
+    url.searchParams.get("pathStyle") ?? "",
+  );
+
+  return pathStyle
+    ? `${scheme}://${url.host}/${bucket}/`
+    : `${scheme}://${bucket}.${url.host}/`;
 }

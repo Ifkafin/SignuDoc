@@ -4,7 +4,7 @@ import {
   issueSignedToken,
   presignUrl,
   type IssuedSignedToken,
-} from "@vercel/blob";
+} from "@ifkafin/blob";
 
 import {
   buildPendingUploadPrefix,

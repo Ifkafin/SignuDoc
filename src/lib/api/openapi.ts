@@ -3,8 +3,11 @@
 // path here has a route file, so the two cannot drift apart. Lists of
 // allowed values come from the app's own, so they cannot drift either.
 
+import { MAX_CHECKBOX_GROUP_BOXES, selectionRules } from "../field-choices.ts";
 import { getMaxSignersPerEnvelope } from "../signer-limit.ts";
+import { dateFormats } from "../signing-date.ts";
 import {
+  alwaysRequiredFieldTypes,
   fieldTypes,
   MAX_SIGNERS_CEILING,
   signatureMeanings,
@@ -249,9 +252,23 @@ export function buildOpenApiDocument(
         Field: {
           description:
             "Position and size are fractions of the page (0 to 1), measured from its top left corner.",
+          if: {
+            properties: {
+              type: { enum: [...alwaysRequiredFieldTypes], type: "string" },
+            },
+            required: ["type"],
+          },
           properties: {
+            dateFormat: {
+              default: "date",
+              description:
+                "Date fields only. What is stamped when the signer signs, in their time zone: date (November 19, 2026), date_time (November 19, 2026, 2:30 PM (UTC+05:30)) or time (2:30 PM (UTC+05:30)).",
+              enum: [...dateFormats],
+              type: "string",
+            },
             groupId: {
-              description: "Radio buttons in one group.",
+              description:
+                "Radio buttons in one group, or checkboxes in one group. Every radio button needs one; a checkbox has one only when it is answered together with others.",
               maxLength: 64,
               minLength: 1,
               pattern: "\\S",
@@ -265,7 +282,25 @@ export function buildOpenApiDocument(
               type: "array",
             },
             page: { minimum: 1, type: "integer" },
-            required: { default: true, type: "boolean" },
+            required: {
+              default: true,
+              description:
+                "Whether the signer must complete this field. Always required for signature, initials, date and name fields (false is refused with 400); text, checkbox, number, dropdown and radio fields may set false. Ignored for grouped checkboxes, whose selectionRule decides it.",
+              type: "boolean",
+            },
+            selectionCount: {
+              description:
+                "Grouped checkboxes only, with a selectionRule other than all: the number of boxes the rule counts. The same on every box of the group.",
+              maximum: MAX_CHECKBOX_GROUP_BOXES,
+              minimum: 1,
+              type: "integer",
+            },
+            selectionRule: {
+              description:
+                "Grouped checkboxes only, and the same on every box of the group: how many boxes the signer must tick. at_least, at_most or exactly selectionCount of them, or all of them. It also sets required: the boxes of an at_most group are optional, the others required.",
+              enum: [...selectionRules],
+              type: "string",
+            },
             signer: { description: "The signer's ref.", type: "string" },
             type: { enum: [...fieldTypes], type: "string" },
             width: { exclusiveMinimum: 0, maximum: 1, type: "number" },
@@ -273,6 +308,11 @@ export function buildOpenApiDocument(
             y: { maximum: 1, minimum: 0, type: "number" },
           },
           required: ["signer", "type", "page", "x", "y", "width", "height"],
+          then: {
+            properties: {
+              required: { const: true, type: "boolean" },
+            },
+          },
           type: "object",
         },
         SendOptions: {

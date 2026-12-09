@@ -14,6 +14,7 @@ import {
 } from "../utils/env.ts";
 import { buildEmailAddresses, type EmailAddresses } from "./email-addresses.ts";
 import { CAPTURED_MESSAGE_ID_PREFIX } from "./captured-email.ts";
+import { createSmtpEmailService, type SmtpTransport } from "./email-smtp.ts";
 import {
   assertServiceConfig,
   ServiceConfigurationError,
@@ -27,7 +28,7 @@ const EMAIL_ENV_KEYS = ["RESEND_API_KEY"] as const;
 const DEFAULT_CAPTURE_DIR = ".data/outbox";
 const DEFAULT_CAPTURE_SENDER_ADDRESS = "dev@signudoc.localhost";
 
-export type EmailDriver = "capture" | "resend";
+export type EmailDriver = "capture" | "resend" | "smtp";
 
 export type EmailAttachment = {
   content: Uint8Array;
@@ -38,16 +39,18 @@ export type EmailAttachment = {
 /**
  * Resend accepts up to 40 MB per message once attachments are base64
  * encoded, which makes them a third larger. Above this the message goes out
- * with links only.
+ * with links only. A driver with a smaller limit says so through
+ * EmailService.maxAttachmentBytes.
  */
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 export function fitsAsAttachments(
   attachments: readonly EmailAttachment[],
+  maxBytes: number = MAX_ATTACHMENT_BYTES,
 ): boolean {
   return (
     attachments.reduce((total, item) => total + item.content.byteLength, 0) <=
-    MAX_ATTACHMENT_BYTES
+    maxBytes
   );
 }
 
@@ -77,6 +80,8 @@ type CreateEmailServiceOptions = {
   /** Replaced in tests, where there is no database to read settings from. */
   resolveAddresses?: () => Promise<EmailAddresses>;
   resendClient?: Resend;
+  /** Replaced in tests: the SMTP transport used with EMAIL_DRIVER=smtp. */
+  smtpTransport?: SmtpTransport;
   /** Replaced in tests, so that they do not really wait. */
   wait?: (milliseconds: number) => Promise<void>;
 };
@@ -159,7 +164,9 @@ function buildResendPayload(
     ...(message.attachments?.length
       ? {
           attachments: message.attachments.map((attachment) => ({
-            content: Buffer.from(attachment.content),
+            // As it is, not copied: Resend reads it through a view to
+            // base64-encode it, and a signed PDF can be tens of megabytes.
+            content: attachment.content,
             contentType: attachment.contentType,
             filename: attachment.filename,
           })),
@@ -181,6 +188,11 @@ function buildResendPayload(
 }
 
 export interface EmailService {
+  /**
+   * The most attachment bytes one message may carry, when the driver's limit
+   * is below MAX_ATTACHMENT_BYTES. Larger copies go out with links only.
+   */
+  readonly maxAttachmentBytes?: number;
   send(
     message: TransactionalEmailMessage,
     options?: EmailSendOptions,
@@ -195,15 +207,24 @@ export function resolveEmailDriver(env: EnvSource = process.env): EmailDriver {
   const configuredDriver = env.EMAIL_DRIVER?.trim().toLowerCase();
 
   if (!configuredDriver) {
-    return "resend";
+    // An SMTP server named without a driver means that server is meant,
+    // unless Resend is set up too: then Resend stays the driver, and SMTP
+    // takes over only when EMAIL_DRIVER=smtp says so.
+    return readEnv(env, "SMTP_HOST") && !readEnv(env, "RESEND_API_KEY")
+      ? "smtp"
+      : "resend";
   }
 
-  if (configuredDriver === "capture" || configuredDriver === "resend") {
+  if (
+    configuredDriver === "capture" ||
+    configuredDriver === "resend" ||
+    configuredDriver === "smtp"
+  ) {
     return configuredDriver;
   }
 
   throw new Error(
-    `Unknown EMAIL_DRIVER "${configuredDriver}". Use "resend" or "capture".`,
+    `Unknown EMAIL_DRIVER "${configuredDriver}". Use "resend", "smtp" or "capture".`,
   );
 }
 
@@ -374,6 +395,16 @@ export function createLazyEmailService(
   const resolve = () => (service ??= create());
 
   return {
+    // The driver's attachment limit, read through to the real service. Left
+    // undefined while no provider is set up, so that reading it never fails
+    // where the send itself would report the missing setting.
+    get maxAttachmentBytes() {
+      try {
+        return resolve().maxAttachmentBytes;
+      } catch {
+        return undefined;
+      }
+    },
     send: async (message, options) => resolve().send(message, options),
     sendBatch: async (messages, options) =>
       resolve().sendBatch(messages, options),
@@ -384,10 +415,20 @@ export function createEmailService({
   env = process.env,
   resolveAddresses = () => resolveEmailAddresses(env),
   resendClient,
+  smtpTransport,
   wait = waitFor,
 }: CreateEmailServiceOptions = {}): EmailService {
   if (!resendClient && resolveEmailDriver(env) === "capture") {
     return createCaptureEmailService(env, resolveAddresses);
+  }
+
+  if (smtpTransport || (!resendClient && resolveEmailDriver(env) === "smtp")) {
+    return createSmtpEmailService({
+      env,
+      resolveAddresses,
+      transport: smtpTransport,
+      wait,
+    });
   }
 
   if (!resendClient) {

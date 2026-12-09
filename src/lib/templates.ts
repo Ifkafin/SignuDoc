@@ -508,12 +508,15 @@ export async function saveEnvelopeAsTemplate(
       return roleId
         ? [
             {
+              dateFormat: field.dateFormat,
               groupId: field.groupId,
               height: field.height,
               label: field.label,
               options: field.options,
               page: field.page,
               required: field.required,
+              selectionCount: field.selectionCount,
+              selectionRule: field.selectionRule,
               signerId: roleId,
               type: field.type,
               width: field.width,

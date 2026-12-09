@@ -1,4 +1,5 @@
 import { type EnvSource } from "../utils/env.ts";
+import { createAzureStorageService } from "./storage/azure.ts";
 import { createBlobStorageService } from "./storage/blob.ts";
 import { resolveStorageDriver } from "./storage/driver.ts";
 import { createLocalStorageService } from "./storage/local.ts";
@@ -47,6 +48,8 @@ export function createStorageService({
   env = process.env,
 }: CreateStorageServiceOptions = {}): StorageService {
   switch (resolveStorageDriver(env)) {
+    case "azure":
+      return createAzureStorageService({ env });
     case "blob":
       return createBlobStorageService({ env });
     case "local":
